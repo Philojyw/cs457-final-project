@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import selectors
+import secrets
 import socket
 import struct
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +17,7 @@ HEADER_FORMAT = "!I"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 MAX_MESSAGE_SIZE = 1_048_576
 NORMAL_ROUNDS = 3
+RECONNECT_GRACE = 60.0
 
 QUESTIONS = [
     {
@@ -125,6 +128,8 @@ class ClientSession:
     expected_payload_len: int | None = None
     close_after_write: bool = False
     closed: bool = False
+    resume_token: str = ""
+    disconnect_deadline: float | None = None
 
 
 class TriviaServer:
@@ -155,12 +160,15 @@ class TriviaServer:
 
         try:
             while True:
-                for key, mask in self.selector.select(timeout=None):
+                self._expire_disconnections()
+                for key, mask in self.selector.select(timeout=0.25):
                     if key.data is None:
                         self._accept_client(key.fileobj)
                         continue
 
                     session = key.data
+                    if session.closed:
+                        continue
                     try:
                         if mask & selectors.EVENT_READ:
                             self._handle_read(session)
@@ -173,7 +181,10 @@ class TriviaServer:
                         TimeoutError,
                         OSError,
                     ) as exc:
-                        print(f"Connection error from {session.addr}: {exc}")
+                        print(
+                            f"Connection error from {session.addr}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
                         self._handle_disconnect(session)
         except KeyboardInterrupt:
             print("\nServer interrupted. Closing connections.")
@@ -209,6 +220,7 @@ class TriviaServer:
             return
 
         if data == b"":
+            print(f"TCP EOF from {session.addr}")
             self._handle_disconnect(session)
             return
 
@@ -287,7 +299,7 @@ class TriviaServer:
             return
 
         if session.close_after_write:
-            self._close_session(session)
+            self._handle_disconnect(session)
         else:
             self._set_read_only(session)
 
@@ -328,6 +340,9 @@ class TriviaServer:
             "STATE_UPDATE",
             "ERROR",
             "GAME_OVER",
+            "SESSION_TOKEN",
+            "PLAYER_STATUS",
+            "STATE_RESUME",
         }:
             self._queue_error(
                 session,
@@ -346,11 +361,14 @@ class TriviaServer:
         session: ClientSession,
         message: dict[str, Any],
     ) -> None:
-        if set(message) != {"message_type", "user_alias"}:
+        if set(message) not in (
+            {"message_type", "user_alias"},
+            {"message_type", "user_alias", "resume_token"},
+        ):
             self._queue_error(
                 session,
                 "MALFORMED_MESSAGE",
-                "CONNECT requires only message_type and user_alias.",
+                "CONNECT requires user_alias; resume_token is optional.",
             )
             return
 
@@ -371,6 +389,30 @@ class TriviaServer:
             )
             return
 
+        self._expire_disconnections()
+        if self.state in ACTIVE_GAME_STATES:
+            for player in (self.player_1, self.player_2):
+                if player is None or player.user_alias != alias:
+                    continue
+                if not player.closed:
+                    self._queue_error(session, "ALIAS_TAKEN", "Alias in use.")
+                elif (
+                    isinstance(message.get("resume_token"), str)
+                    and secrets.compare_digest(
+                        message["resume_token"].encode("utf-8"),
+                        player.resume_token.encode("utf-8"),
+                    )
+                ):
+                    self._resume_player(session, player)
+                    return
+                else:
+                    self._queue_error(
+                        session, "INVALID_RESUME_TOKEN",
+                        "Returning players must supply their session token.",
+                    )
+                session.close_after_write = True
+                return
+
         if self.player_1 is None and not self.ending_game:
             self._register_player(session, alias, 1)
             self.state = "WAITING_FOR_PLAYER_2"
@@ -378,7 +420,8 @@ class TriviaServer:
             print(f"Player 1 registered as {alias!r}")
             return
 
-        if self.player_2 is None and self.player_1 is not None:
+        if (self.player_2 is None and self.player_1 is not None
+                and not self.ending_game):
             if alias == self.player_1.user_alias:
                 self._queue_error(
                     session,
@@ -408,6 +451,11 @@ class TriviaServer:
         session.registered = True
         session.user_alias = alias
         session.player_number = player_number
+        session.resume_token = secrets.token_urlsafe(24)
+        self._queue_message(session, {
+            "message_type": "SESSION_TOKEN",
+            "resume_token": session.resume_token,
+        })
 
         if player_number == 1:
             self.player_1 = session
@@ -557,6 +605,8 @@ class TriviaServer:
         return bool(
             self.player_1
             and self.player_2
+            and not self.player_1.closed
+            and not self.player_2.closed
             and self.player_1.has_answered
             and self.player_2.has_answered
         )
@@ -660,45 +710,114 @@ class TriviaServer:
             self._queue_message(player, payload)
             player.close_after_write = True
 
+    def _resume_player(
+        self, session: ClientSession, previous: ClientSession,
+    ) -> None:
+        """Attach a new socket without replacing the player's game progress."""
+        session.registered = True
+        session.user_alias = previous.user_alias
+        session.player_number = previous.player_number
+        session.resume_token = previous.resume_token
+        session.has_answered = previous.has_answered
+        session.answer = previous.answer
+        if previous is self.player_1:
+            self.player_1 = session
+        else:
+            self.player_2 = session
+
+        self._broadcast({
+            "message_type": "PLAYER_STATUS",
+            "user_alias": session.user_alias,
+            "status": "CONNECTED",
+        })
+        for player in (self.player_1, self.player_2):
+            if player is not None and not player.closed:
+                self._queue_message(player, self._resume_payload(player))
+        print(
+            f"STATE_RESUME: {session.user_alias}; "
+            f"Q{self.question_number}; score {self.p1_score}-{self.p2_score}; "
+            f"answered={session.has_answered}"
+        )
+        if self._both_players_answered():
+            self._evaluate_round()
+
+    def _resume_payload(self, player: ClientSession) -> dict[str, Any]:
+        question = self._current_question()
+        opponent = self.player_2 if player is self.player_1 else self.player_1
+        return {
+            "message_type": "STATE_RESUME",
+            "question_number": self.question_number,
+            "question": question["question"],
+            **{f"option{i}": option for i, option in
+               enumerate(question["options"], 1)},
+            "client_one_score": self.p1_score,
+            "client_two_score": self.p2_score,
+            "is_sudden_death": self.in_sudden_death,
+            "role": player.player_number == 1,
+            "opponent_alias": opponent.user_alias,
+            "has_answered": player.has_answered,
+            "opponent_has_answered": opponent.has_answered,
+            "opponent_connected": not opponent.closed,
+        }
+
     def _handle_disconnect(self, session: ClientSession) -> None:
         if session.closed:
             return
-
+        if session.registered and self.state in ACTIVE_GAME_STATES:
+            session.disconnect_deadline = time.monotonic() + RECONNECT_GRACE
+            self._close_session(session, preserve_player=True)
+            print(
+                f"TEMPORARILY_DISCONNECTED: {session.user_alias}; "
+                f"state preserved for {RECONNECT_GRACE:g}s; "
+                f"Q{self.question_number}; "
+                f"score {self.p1_score}-{self.p2_score}; "
+                f"answered={session.has_answered}"
+            )
+            self._broadcast({
+                "message_type": "PLAYER_STATUS",
+                "user_alias": session.user_alias,
+                "status": "TEMPORARILY_DISCONNECTED",
+                "grace_seconds": RECONNECT_GRACE,
+            })
+            return
         was_player_1 = session is self.player_1
-        was_player_2 = session is self.player_2
-        opponent = None
-        if was_player_1:
-            opponent = self.player_2
-        elif was_player_2:
-            opponent = self.player_1
-
-        if session.registered:
-            print(f"Player disconnected: {session.user_alias}")
-
-        if (
-            session.registered
-            and self.state in ACTIVE_GAME_STATES
-            and opponent is not None
-            and not opponent.closed
-        ):
-            self.state = "GAME_OVER"
-            self.ending_game = True
-            payload = {
-                "message_type": "GAME_OVER",
-                "winner_alias": opponent.user_alias,
-                "client_one_score": self.p1_score,
-                "client_two_score": self.p2_score,
-                "end_reason": "FORFEIT",
-            }
-            self._queue_message(opponent, payload)
-            opponent.close_after_write = True
-            print(f"Forfeit victory awarded to {opponent.user_alias}")
-
         self._close_session(session)
-
         if was_player_1 and self.player_2 is None and not self.ending_game:
             self.state = "WAITING_FOR_PLAYER_1"
             print("Lobby reset. Waiting for Player 1...")
+
+    def _expire_disconnections(self) -> None:
+        if self.state not in ACTIVE_GAME_STATES:
+            return
+        players = (self.player_1, self.player_2)
+        now = time.monotonic()
+        expired = [p for p in players if p is not None and p.closed
+                   and p.disconnect_deadline is not None
+                   and now >= p.disconnect_deadline]
+        if not expired:
+            return
+        connected = [p for p in players if p is not None and not p.closed]
+        self.state = "GAME_OVER"
+        self.ending_game = True
+        winner = connected[0] if connected else None
+        print("Reconnect grace period expired; ending match.")
+        if winner is not None:
+            self._queue_message(winner, {
+                "message_type": "GAME_OVER",
+                "winner_alias": winner.user_alias,
+                "client_one_score": self.p1_score,
+                "client_two_score": self.p2_score,
+                "end_reason": "FORFEIT",
+            })
+            winner.close_after_write = True
+        for player in players:
+            if player is not None and player.closed:
+                if player is self.player_1:
+                    self.player_1 = None
+                if player is self.player_2:
+                    self.player_2 = None
+        if self.player_1 is None and self.player_2 is None:
+            self._reset_match()
 
     def _queue_error(
         self,
@@ -737,7 +856,9 @@ class TriviaServer:
             data=session,
         )
 
-    def _close_session(self, session: ClientSession) -> None:
+    def _close_session(
+        self, session: ClientSession, preserve_player: bool = False,
+    ) -> None:
         if session.closed:
             return
 
@@ -753,6 +874,8 @@ class TriviaServer:
             pass
 
         self.sessions.discard(session)
+        if preserve_player:
+            return
         if session is self.player_1:
             self.player_1 = None
         if session is self.player_2:

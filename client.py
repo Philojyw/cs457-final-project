@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import queue
 import socket
 import struct
 import sys
+import threading
+from pathlib import Path
 from typing import Any
 
 HEADER_FORMAT = "!I"
@@ -99,10 +104,28 @@ def recv_message(sock: socket.socket) -> dict[str, Any] | None:
     return message
 
 
+def read_terminal_line(prompt: str) -> str:
+    """Read a line without holding Python's buffered stdin lock."""
+    print(prompt, end="", flush=True)
+    data = bytearray()
+    while True:
+        char = os.read(sys.stdin.fileno(), 1)
+        if not char:
+            if not data:
+                raise EOFError
+            break
+        if char == b"\n":
+            break
+        data.extend(char)
+    return data.decode(sys.stdin.encoding or "utf-8", errors="replace")
+
+
 def prompt_alias() -> str:
     """Prompt until the user supplies an alias allowed by the protocol."""
     while True:
-        alias = input("Choose a player alias (1-16 characters): ").strip()
+        alias = read_terminal_line(
+            "Choose a player alias (1-16 characters): "
+        ).strip()
         if 1 <= len(alias) <= 16:
             return alias
         print("Alias must contain between 1 and 16 characters.")
@@ -111,7 +134,7 @@ def prompt_alias() -> str:
 def prompt_answer(question_number: int) -> int:
     """Prompt for one answer choice in the protocol's allowed range."""
     while True:
-        answer_text = input(
+        answer_text = read_terminal_line(
             f"Your answer for question {question_number} (1-4): "
         ).strip()
         try:
@@ -136,6 +159,9 @@ def display_question(message: dict[str, Any]) -> None:
 def process_server_message(
     sock: socket.socket,
     message: dict[str, Any],
+    questions: queue.Queue,
+    token_path: Path,
+    prompted: set[int],
 ) -> bool:
     """Handle one server message; return False when the session is complete."""
     message_type = message.get("message_type")
@@ -150,18 +176,34 @@ def process_server_message(
         print(f"You are {role}.")
         print(f"Opponent: {message['opponent_alias']}")
 
-    elif message_type == "SEND_QUESTION":
-        display_question(message)
-        answer = prompt_answer(message["question_number"])
-        send_message(
-            sock,
-            {
-                "message_type": "SEND_ANSWER",
-                "question_number": message["question_number"],
-                "answer": answer,
-            },
-        )
-        print("Answer submitted. Waiting for the other player...")
+    elif message_type == "SESSION_TOKEN":
+        save_token(token_path, message["resume_token"])
+        print("Session token saved locally for reconnection.")
+
+    elif message_type == "PLAYER_STATUS":
+        print(f"\n{message['user_alias']}: {message['status']}")
+        if message["status"] == "TEMPORARILY_DISCONNECTED":
+            print(f"Waiting up to {message['grace_seconds']:g}s for reconnect.")
+
+    elif message_type in {"SEND_QUESTION", "STATE_RESUME"}:
+        if message_type == "STATE_RESUME":
+            print("\nSTATE_RESUME: Game state restored.")
+            print(f"Current question: {message['question_number']}")
+            print(
+                f"Score - Player 1: {message['client_one_score']} | "
+                f"Player 2: {message['client_two_score']}"
+            )
+            print(f"Already answered: {message['has_answered']}")
+            print(f"Opponent answered: {message['opponent_has_answered']}")
+            if not message["opponent_connected"]:
+                print("Opponent is temporarily disconnected.")
+            if message["has_answered"]:
+                print("Answer already recorded. Waiting for the next round.")
+                return True
+        number = message["question_number"]
+        if number not in prompted:
+            prompted.add(number)
+            questions.put(message)
 
     elif message_type == "STATE_UPDATE":
         print()
@@ -182,6 +224,7 @@ def process_server_message(
         )
 
     elif message_type == "GAME_OVER":
+        token_path.unlink(missing_ok=True)
         print()
         print("Game over!")
         print(f"Winner: {message['winner_alias']}")
@@ -199,6 +242,40 @@ def process_server_message(
     return True
 
 
+def token_file(hostname: str, port: int, alias: str) -> Path:
+    """Choose a private token file unique to this server and player."""
+    key = hashlib.sha256(f"{hostname.lower()}:{port}:{alias}".encode()).hexdigest()
+    return Path.home() / ".trivianet" / key
+
+
+def save_token(path: Path, token: str) -> None:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(token)
+
+
+def answer_worker(sock: socket.socket, questions: queue.Queue) -> None:
+    """Keep terminal input from blocking incoming network notifications."""
+    try:
+        while True:
+            message = questions.get()
+            display_question(message)
+            number = message["question_number"]
+            answer = prompt_answer(number)
+            send_message(sock, {
+                "message_type": "SEND_ANSWER",
+                "question_number": number,
+                "answer": answer,
+            })
+            print("Answer submitted. Waiting for the other player...")
+    except (OSError, EOFError):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 def run_client(hostname: str, port: int) -> None:
     """Resolve, connect, register, and run the interactive game loop."""
     server_ip = resolve_server(hostname)
@@ -206,17 +283,20 @@ def run_client(hostname: str, port: int) -> None:
 
     alias = prompt_alias()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    token_path = token_file(hostname, port, alias)
+    questions = queue.Queue()
+    prompted: set[int] = set()
 
     try:
         sock.connect((server_ip, port))
         print(f"Connected to {hostname}:{port}")
-        send_message(
-            sock,
-            {
-                "message_type": "CONNECT",
-                "user_alias": alias,
-            },
-        )
+        connect = {"message_type": "CONNECT", "user_alias": alias}
+        if token_path.exists():
+            connect["resume_token"] = token_path.read_text(encoding="utf-8")
+        send_message(sock, connect)
+        threading.Thread(
+            target=answer_worker, args=(sock, questions), daemon=True,
+        ).start()
 
         keep_running = True
         while keep_running:
@@ -224,14 +304,13 @@ def run_client(hostname: str, port: int) -> None:
             if message is None:
                 print("Server closed the connection.")
                 break
-            keep_running = process_server_message(sock, message)
+            keep_running = process_server_message(
+                sock, message, questions, token_path, prompted,
+            )
 
     except (KeyboardInterrupt, EOFError):
         print("\nDisconnecting from TriviaNet...")
-        try:
-            send_message(sock, {"message_type": "DISCONNECT"})
-        except OSError:
-            pass
+        # Closing TCP exercises the same recovery path as a dropped client.
     except ConnectionRefusedError:
         print(f"[ERROR] Connection refused by {hostname}:{port}.")
         print(
