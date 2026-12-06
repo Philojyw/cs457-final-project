@@ -14,6 +14,7 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
+import termios
 
 HEADER_FORMAT = "!I"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
@@ -260,6 +261,8 @@ def answer_worker(sock: socket.socket, questions: queue.Queue) -> None:
     try:
         while True:
             message = questions.get()
+            if sys.stdin.isatty():
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
             display_question(message)
             number = message["question_number"]
             answer = prompt_answer(number)
