@@ -192,4 +192,86 @@ ChatGPT was used to help translate the existing Sprint 1 protocol/FSM and Sprint
 
 --- 
 
-## 5. CML Multi-Subnet Topology & Wireshark Deployment Plan (Sprint 4 & 5 Deliverable) *To be completed during Sprints 4 and 5.*
+## 5. CML Multi-Subnet Topology & Wireshark Deployment Plan (Sprint 4 & 5 Deliverable) 
+
+### 5.1 CML Network Topology
+
+TriviaNet is deployed in Cisco Modeling Labs (CML) using one Cisco IOS router and three Alpine Linux hosts. Each host is located on a separate IPv4 subnet.
+
+| Node | IP Address | Subnet | Default Gateway | Address Assignment |
+|---|---|---|---|---|
+| ML-Client1 | 192.168.10.2 | 192.168.10.0/24 | 192.168.10.1 | DHCP |
+| ML-Client2 | 192.168.11.2 | 192.168.11.0/24 | 192.168.11.1 | DHCP |
+| ML-Server | 192.168.20.100 | 192.168.20.0/24 | 192.168.20.1 | Static |
+
+The client IP addresses reflect the DHCP leases observed during testing. Router ML-R1 connects the client networks through GigabitEthernet0/1 and GigabitEthernet0/2 and the server network through GigabitEthernet0/3. Because all three internal networks are directly connected, additional static routes between them are unnecessary.
+
+An external connector attached to GigabitEthernet0/0 provides external network access through NAT. This allows the Alpine nodes to retrieve software packages and project files from GitHub.
+
+### 5.2 DHCP, DNS & Network Verification
+
+ML-R1 provides separate DHCP pools for the two client subnets. DHCP supplies each client with an IPv4 address, subnet mask, default gateway, and DNS server address. The game server uses the static IPv4 address `192.168.20.100/24`.
+
+The router also provides local DNS resolution for `server.leman.edu`, which maps to `192.168.20.100`. This allows the clients to locate the game server without hardcoding its IP address into the application.
+
+Network verification during Sprint 4 included inspection of the router's interface status, routing table, and DHCP bindings. Both clients successfully pinged the game server with 0% packet loss and resolved its hostname to the correct IPv4 address. A Wireshark DNS capture documents the query and A-record response over UDP port 53.
+
+The exported topology and network verification evidence are documented in `sprint_4_topology.yaml`, `sprint_4_network_report.md`, and `sprint_4_dns_lookup.pcap`.
+
+### 5.3 Application Deployment
+
+The Python application is deployed on the three Alpine Linux nodes. The server binds to `0.0.0.0` on TCP port 8080. Both clients connect using the configured DNS hostname.
+
+Server execution:
+
+```bash
+python3 -u server.py -p 8080
+```
+
+Client execution:
+
+```bash
+python3 -u client.py -i server.Leman.edu -p 8080
+```
+
+The server retains its selector-based concurrency model and authoritative game state. The clients use separate threads for terminal input so they can continue receiving network messages while waiting for user input.
+
+### 5.4 Link Degradation & Transport-Layer Testing
+
+During Sprint 5, artificial network impairments are applied to the link between ML-R1's GigabitEthernet0/3 interface and the game server's eth0 interface. This subjects both client-server TCP connections to degraded network conditions.
+
+The required test parameters are:
+
+- Round-trip latency: 100–250 ms.
+- Jitter: 20 ms.
+- Packet loss: 5–10%.
+
+The exact configured values are documented in the Sprint 5 impairment report and its CML screenshot.
+
+Gameplay traffic is captured on the impaired link and analyzed using Wireshark. The analysis examines TCP retransmissions, duplicate acknowledgments, out-of-order segments, and acknowledgment delays. In the captured traffic, frames 38 and 41 contain the same 389-byte TCP payload, transmitted approximately 1.052 seconds apart. Frame 42 acknowledges the data. This exchange is consistent with timeout-based retransmission and demonstrates how TCP can recover from unacknowledged data without requiring application-level retransmission logic.
+
+The raw traffic is recorded in `sprint_5_degraded_network.pcap`, with annotated evidence and analysis included in `sprint_5_report.md`.
+
+### 5.5 Stateful Disconnect & Reconnection
+
+Sprint 5 supersedes the immediate disconnect-and-forfeit behavior described in the Sprint 1–3 specifications for active matches. The server preserves game state independently of individual TCP connections.
+
+- **Disconnection detection:** TCP EOF, socket exceptions, or an application `DISCONNECT` message trigger connection cleanup without immediately terminating an active match.
+- **State preservation:** The server marks the player as `TEMPORARILY_DISCONNECTED` and preserves the current question, both scores, submitted answers, player roles, and sudden-death status for a 60-second grace period.
+- **Opponent notification:** The server sends a `PLAYER_STATUS` message to the remaining connected player.
+- **Session identification:** The server generates a random reconnection token, delivered through `SESSION_TOKEN`. The client stores this token locally and includes it in its subsequent `CONNECT` request with the same alias.
+- **Reconnection validation:** The server verifies the alias and token before attaching the new socket to the existing player session.
+- **State resumption:** The server sends `STATE_RESUME` to both connected players. The message contains the current question, answer choices, scores, sudden-death status, and answer-submission status. Round progression resumes when both players are connected and have submitted valid answers.
+- **Grace-period expiration:** If a disconnected player's grace period expires, the remaining connected player wins by forfeit. If neither player is connected, the match is cleaned up.
+
+Reconnection was tested in CML under degraded network conditions. One captured exchange shows `STATE_RESUME` restoring Question 3 with both player scores still at 1–1, followed by additional answer submissions and progression into sudden death. The design preserves application state across client connection failures but does not persist state across server restarts.
+
+### 5.6 Final Documentation & Demonstration
+
+The final project package contains the complete Python application, SOW, application protocol and FSM specifications, concurrency design, exported CML topology, and network testing documentation.
+
+The Sprint 5 combined report includes the link impairment configuration, annotated Wireshark analysis, reconnection evidence, architectural model evaluation, Python library rationale, and project retrospective.
+
+The final video walkthrough will demonstrate the CML topology, packet traversal between subnets, DHCP and DNS, custom TCP message framing, network degradation, concurrent gameplay, answer validation, and stateful disconnection and reconnection. The walkthrough must be no longer than ten minutes and narrated in my own voice.
+
+The completed project and supporting documentation will be committed to the public Git repository, with the repository URL submitted through Canvas.
